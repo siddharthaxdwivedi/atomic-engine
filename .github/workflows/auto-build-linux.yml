@@ -1,13 +1,13 @@
 name: Auto-build Atomic Engine (Maya/Strata) Linux (RTX 5070, sm_120)
 
 # Watches AtomicBot-ai/atomic-engine main. When a new commit lands, builds the
-# Atomic Engine (strata) for sm_120 (RTX 50-series / 5070) on a Linux runner
-# and publishes it as a release tagged auto-linux-<short-sha>.
-# Uses upstream's tools/packaging/build_cuda_linux.sh (VARIANT=cuda13), trimmed
-# to ARCHS=120. The engine runtime-dispatches its AVX-512 CPU expert kernels,
-# so a portable build still uses full speed on a 7800X3D-class CPU.
-# NOTE: this builds the general strata engine (Qwen4-primary). The DeepSeek
-# maya-ds4 worker needs ATOMIC_MAYA=1 (separate, heavier build) - ask if wanted.
+# Atomic Engine for sm_120 (RTX 50-series / 5070) on a Linux runner and
+# publishes it as a release tagged auto-linux-<short-sha>.
+# Builds the Maya variant (STRATA_POLY_ONLY=1 + ATOMIC_MAYA=1): strata-poly
+# (Qwen4) PLUS the maya-ds4 DeepSeek V4.1 Flash worker, via upstream's
+# tools/packaging/build_cuda_linux.sh (VARIANT=cuda13, ARCHS=120).
+# The engine runtime-dispatches its AVX-512 CPU expert kernels, so a portable
+# build still uses full speed on a 7800X3D-class CPU.
 
 on:
   schedule:
@@ -97,11 +97,14 @@ jobs:
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -q
+          # cuda-profiler-api + cuda-nvtx: the maya-ds4 worker build needs the CUDA
+          # Profiler API headers (tools/maya/README.md) on top of cuBLAS.
           sudo apt-get install -y --no-install-recommends ninja-build ccache python3-venv python3-pip \
             cuda-nvcc-${{ env.CUDA_MINOR }} cuda-cudart-dev-${{ env.CUDA_MINOR }} \
             libcublas-dev-${{ env.CUDA_MINOR }} cuda-crt-${{ env.CUDA_MINOR }} \
             cuda-cccl-${{ env.CUDA_MINOR }} cuda-nvrtc-dev-${{ env.CUDA_MINOR }} \
-            cuda-cuobjdump-${{ env.CUDA_MINOR }}
+            cuda-cuobjdump-${{ env.CUDA_MINOR }} cuda-profiler-api-${{ env.CUDA_MINOR }} \
+            cuda-nvtx-${{ env.CUDA_MINOR }}
           cuda_dir="/usr/local/cuda-${{ env.CUDA_MINOR }}"
           echo "$cuda_dir/lib64" | sudo tee /etc/ld.so.conf.d/cuda.conf >/dev/null
           sudo ldconfig
@@ -117,10 +120,13 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install -q -r terminal/requirements.txt -r terminal/requirements-build.txt
           echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
 
-      - name: Build engine (sm_120, cuda13)
+      - name: Build engine (sm_120, cuda13, maya-ds4)
         env:
           VARIANT: cuda13
           ARCHS: '120'
+          STRATA_POLY_ONLY: '1'
+          ATOMIC_MAYA: '1'
+          STRATA_CMAKE_EXTRA: '-DSTRATA_GEOMETRY=flash_next -DSTRATA_GEOMETRY_FILE= -DSTRATA_POLY_NEMOCHONK=ON'
         run: |
           export BUILD_JOBS="$(nproc)"
           export CUDA_HOME="/usr/local/cuda-${{ env.CUDA_MINOR }}"
@@ -152,4 +158,4 @@ jobs:
           gh release create "$tag" "atomic-linux-x64-${{ steps.sync.outputs.built_sha }}.tar.gz" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Atomic Engine auto-build ${{ steps.sync.outputs.built_sha }} (Linux x64 sm_120)" \
-            --notes "Built from $UPSTREAM@${{ needs.check.outputs.sha }}. Linux x64, sm_120 (RTX 5070), CUDA ${{ env.CUDA_MINOR }}. General strata engine (Qwen4-primary). Runtime-dispatched AVX-512 CPU expert kernels. DeepSeek maya-ds4 worker not included (needs ATOMIC_MAYA=1)."
+            --notes "Built from $UPSTREAM@${{ needs.check.outputs.sha }}. Linux x64, sm_120 (RTX 5070), CUDA ${{ env.CUDA_MINOR }}. Maya variant: strata-poly (Qwen4) + maya-ds4 (DeepSeek V4.1 Flash worker). Runtime-dispatched AVX-512 CPU expert kernels."
