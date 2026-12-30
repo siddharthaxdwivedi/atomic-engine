@@ -1,0 +1,153 @@
+name: Auto-build Atomic Engine (Maya/Strata) Linux (RTX 5070, sm_120)
+
+# Watches AtomicBot-ai/atomic-engine main. When a new commit lands, builds the
+# Atomic Engine (strata) for sm_120 (RTX 50-series / 5070) on a Linux runner
+# and publishes it as a release tagged auto-linux-<short-sha>.
+# Uses upstream's tools/packaging/build_cuda_linux.sh (VARIANT=cuda13), trimmed
+# to ARCHS=120. The engine runtime-dispatches its AVX-512 CPU expert kernels,
+# so a portable build still uses full speed on a 7800X3D-class CPU.
+# NOTE: this builds the general strata engine (Qwen4-primary). The DeepSeek
+# maya-ds4 worker needs ATOMIC_MAYA=1 (separate, heavier build) - ask if wanted.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Upstream ref to build (empty = main)'
+        default: ''
+      force:
+        description: 'Rebuild even if this commit already has a release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-build-linux-atomic
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: AtomicBot-ai/atomic-engine
+  CUDA_MINOR: '13.4'
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      sha: ${{ steps.check.outputs.sha }}
+      short: ${{ steps.check.outputs.short }}
+    steps:
+      - name: Compare upstream HEAD with the last built release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REF="${{ inputs.ref }}"
+          if [ -z "$REF" ]; then REF=refs/heads/main; fi
+          SHA=$(git ls-remote "https://github.com/$UPSTREAM.git" "$REF" | cut -f1)
+          if [ -z "$SHA" ]; then echo "cannot resolve $REF in $UPSTREAM" >&2; exit 1; fi
+          SHORT=${SHA:0:7}
+          echo "upstream $REF = $SHA"
+          TAG="auto-linux-$SHORT"
+          if [ "${{ inputs.force }}" != "true" ] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG already exists, skipping"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "short=$SHORT" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Sync to upstream
+        id: sync
+        env:
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          git fetch --quiet --depth=1 "https://github.com/$UPSTREAM.git" "$SHA" \
+            || git fetch --quiet --depth=1 "https://github.com/$UPSTREAM.git" main
+          git reset --hard FETCH_HEAD
+          git log --oneline -1
+          echo "built_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: atomic-linux-ccache-${{ needs.check.outputs.short }}
+          restore-keys: |
+            atomic-linux-ccache-
+
+      - name: Install CUDA ${{ env.CUDA_MINOR }} and build tools
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends ninja-build ccache python3-venv python3-pip \
+            cuda-nvcc-${{ env.CUDA_MINOR }} cuda-cudart-dev-${{ env.CUDA_MINOR }} \
+            libcublas-dev-${{ env.CUDA_MINOR }} cuda-crt-${{ env.CUDA_MINOR }} \
+            cuda-cccl-${{ env.CUDA_MINOR }} cuda-nvrtc-dev-${{ env.CUDA_MINOR }} \
+            cuda-cuobjdump-${{ env.CUDA_MINOR }}
+          cuda_dir="/usr/local/cuda-${{ env.CUDA_MINOR }}"
+          echo "$cuda_dir/lib64" | sudo tee /etc/ld.so.conf.d/cuda.conf >/dev/null
+          sudo ldconfig
+          echo "$cuda_dir/bin" >> "$GITHUB_PATH"
+          echo "CUDA_HOME=$cuda_dir" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          ccache --set-config=max_size=800M || true
+
+      - name: Set up Python build environment
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --upgrade pip -q
+          "$RUNNER_TEMP/venv/bin/pip" install -q -r terminal/requirements.txt -r terminal/requirements-build.txt
+          echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Build engine (sm_120, cuda13)
+        env:
+          VARIANT: cuda13
+          ARCHS: '120'
+        run: |
+          export BUILD_JOBS="$(nproc)"
+          export CUDA_HOME="/usr/local/cuda-${{ env.CUDA_MINOR }}"
+          export PATH="$CUDA_HOME/bin:$PATH"
+          nvcc --version | tail -2
+          tools/packaging/build_cuda_linux.sh
+
+      - name: Package artifact
+        run: |
+          out=$(ls -d out-engine-cuda13/*/ 2>/dev/null | head -1)
+          if [ -z "$out" ]; then echo "no package in out-engine-cuda13" >&2; ls -R out-engine-cuda13 2>/dev/null; exit 1; fi
+          cp -r "$out" "atomic-linux-x64-${{ steps.sync.outputs.built_sha }}"
+          tar -czf "atomic-linux-x64-${{ steps.sync.outputs.built_sha }}.tar.gz" "atomic-linux-x64-${{ steps.sync.outputs.built_sha }}"
+          ls -la "atomic-linux-x64-${{ steps.sync.outputs.built_sha }}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atomic-linux-x64-${{ steps.sync.outputs.built_sha }}
+          path: atomic-linux-x64-${{ steps.sync.outputs.built_sha }}.tar.gz
+          retention-days: 90
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="auto-linux-${{ steps.sync.outputs.built_sha }}"
+          gh release create "$tag" "atomic-linux-x64-${{ steps.sync.outputs.built_sha }}.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Atomic Engine auto-build ${{ steps.sync.outputs.built_sha }} (Linux x64 sm_120)" \
+            --notes "Built from $UPSTREAM@${{ needs.check.outputs.sha }}. Linux x64, sm_120 (RTX 5070), CUDA ${{ env.CUDA_MINOR }}. General strata engine (Qwen4-primary). Runtime-dispatched AVX-512 CPU expert kernels. DeepSeek maya-ds4 worker not included (needs ATOMIC_MAYA=1)."
