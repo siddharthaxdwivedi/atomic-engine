@@ -125,6 +125,8 @@ jobs:
           export BUILD_JOBS="$(nproc)"
           export CUDA_HOME="/usr/local/cuda-${{ env.CUDA_MINOR }}"
           export PATH="$CUDA_HOME/bin:$PATH"
+          # the git reset can drop the exec bit on the packaging scripts
+          chmod +x tools/packaging/*.sh
           nvcc --version | tail -2
           tools/packaging/build_cuda_linux.sh
 
